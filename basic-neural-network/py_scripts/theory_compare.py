@@ -9,7 +9,6 @@ Models (key -> training script -> W&B artifact you gave):
   remi6   same script, 6-layer run (pass --ckpt remi6=PATH)       (no artifact given)
   arcface train_ddp_v8_transformer_factorized_arcface.py          factorized_harmonic_transformer_best:v14
   v9      train_ddp_v9_transformer_REMI_2drope_cpc_factored.py    rope_2d_music_transformer_best:v41
-  arcface_sm  train_ddp_v8_ablation_softmax_head.py  (ArcFace model, softmax pitch head)   ablation_3drope_softmax_best
 
 IMPORTANT: artifacts called run-<id>-events are W&B's automatic metric-history logs, not checkpoints. The v4, v6 and
 v7-pitch-only scripts only torch.save() to artifacts/best_model.pt on the Kaggle disk and never upload it, so for
@@ -29,6 +28,9 @@ Tests per model
   errors     : pitch-class interval between wrong guesses and the truth, against what unrelated guesses would give.
   --with_random : also measures the embeddings of an UNTRAINED copy of every architecture, so you can say how much of the
                structure is learned and how much is built in by the architecture.
+  multiple testing : the CSV also gets Holm-adjusted p-values (<tag>_q_fifths, <tag>_q_chrom, <tag>_q_k1 .. _q_k6),
+               corrected over every model in the run (families: see HOLM_FAMILIES). Models run separately can be
+               corrected together afterwards: --holm_only a.csv b.csv ... (no models are loaded).
 
 Context used for the key estimate:  lstm / gru: the 128 notes before the predicted note.
                                     transformers: the first 128 notes of the window; notes 129-256 are scored.
@@ -64,7 +66,6 @@ SCRIPTS = {
     "remi12": "train_ddp_v7_transformer_REMI.py",
     "remi6": "train_ddp_v7_transformer_REMI_v2.py",
     "arcface": "train_ddp_v8_transformer_factorized_arcface.py",
-    "arcface_sm": "train_ddp_v8_ablation_softmax_head.py",          # ablation: same model, softmax pitch head
     "v9": "train_ddp_v9_transformer_REMI_2drope_cpc_factored.py",
 }
 ARTIFACTS = {
@@ -73,7 +74,6 @@ ARTIFACTS = {
     "tf6": "riya-rajbhut-student/music-rnn-ddp/best_model:v135", #https://forge.coreweave.com/wandb/riya-rajbhut-student/music-rnn-ddp/runs/tokip0b4/overview?nw=nwuserriyarajbhut
     "remi12": "riya-rajbhut-student/music-rnn-ddp/rei_music_transformer_best:v57", #https://forge.coreweave.com/wandb/riya-rajbhut-student/music-rnn-ddp/runs/pbsphwv8/overview?nw=nwuserriyarajbhut
     "remi6": "riya-rajbhut-student/music-rnn-ddp/best_model:v190", #https://forge.coreweave.com/wandb/riya-rajbhut-student/music-rnn-ddp/runs/w3a86ses/overview?nw=nwuserriyarajbhut
-    "arcface_sm": "riya-rajbhut-student/music-rnn-ddp/ablation_3drope_softmax_best:latest",  # run fopm4z9h (ablation_3drope_softmax_head)
     "arcface": "riya-rajbhut-student/music-rnn-ddp/factorized_harmonic_transformer_best:v14", #https://forge.coreweave.com/wandb/riya-rajbhut-student/music-rnn-ddp/runs/vgopk612?nw=nwuserriyarajbhut
     "v9": "riya-rajbhut-student/music-rnn-ddp/rope_2d_music_transformer_best:v46", #https://forge.coreweave.com/wandb/riya-rajbhut-student/music-rnn-ddp/runs/vxtdzv99/overview?nw=nwuserriyarajbhut
 }
@@ -84,7 +84,6 @@ LABELS = {
     "remi12": "REMI Transformer {layers}L",
     "remi6": "REMI Transformer {layers}L",
     "arcface": "REMI + RoPE + ArcFace",
-    "arcface_sm": "REMI + RoPE + softmax head (ablation)",
     "v9": "REMI + 2D-RoPE + contrastive (v9)",
 }
 # sizes from the hyper-parameters in your scripts; used only for the untrained copies (--with_random / --random_only)
@@ -95,10 +94,8 @@ DEFAULTS = {
     "remi12": dict(hidden=768, layers=12, heads=12, seq=768),
     "remi6": dict(hidden=768, layers=6, heads=8, seq=768),
     "arcface": dict(embed=768, layers=12, heads=12),
-    "arcface_sm": dict(embed=768, layers=12, heads=12),
     "v9": dict(embed=768, layers=12, heads=12, factored=True),
 }
-ARC = ("arcface", "arcface_sm")   # same model class and data pipeline; only the pitch head differs
 N0 = 128                      # notes of context used for the key estimate (transformers: first half of the window)
 
 
@@ -161,7 +158,7 @@ def infer_cfg(key, sd, heads=None):
         L = n_layers(sd, "transformer.layers.")
         return dict(hidden=sd["token_embed.weight"].shape[1], layers=L, seq=sd["pos_embed.weight"].shape[0],
                     heads=heads or (12 if L == 12 else 8))
-    if key in ARC:
+    if key == "arcface":
         return dict(embed=sd["token_embedding.weight"].shape[1], layers=n_layers(sd, "blocks."), heads=heads or 12)
     if key == "v9":
         fac = "token_embedding.pitch_class.weight" in sd
@@ -179,7 +176,7 @@ def construct(key, mod, cfg):
     if key in ("remi12", "remi6"):
         return mod.OptimizedMusicTransformer(num_tokens=384, hidden_size=cfg["hidden"], num_layers=cfg["layers"],
                                              num_heads=cfg["heads"], seq_len=cfg["seq"], dropout_rate=0.0)
-    if key in ARC:
+    if key == "arcface":
         return mod.FactorizedHarmonic3DMusicTransformer(num_tokens=384, embed_dim=cfg["embed"], num_heads=cfg["heads"],
                                                         num_layers=cfg["layers"], dropout_rate=0.0)
     if key == "v9":
@@ -219,7 +216,7 @@ def pitch_vectors(key, m):
         if key in ("remi12", "remi6"):
             return dict(out=f(m.output_head.weight[:128]), inp=octave_mean(f(m.token_embed.weight[:128])),
                         inp_desc="input token embedding, octave-averaged")
-        if key in ARC:                                 # rows normalised for both heads (cosine is unaffected)
+        if key == "arcface":
             W = torch.nn.functional.normalize(m.pitch_head.weight.float(), dim=1)
             return dict(out=f(W), inp=octave_mean(f(m.token_embedding.weight[:128])),
                         inp_desc="input token embedding, octave-averaged")
@@ -240,7 +237,7 @@ def make_dataset(key, mod, data_root):
     if not root.exists():
         mod.download_maestro_dataset(str(root.parent))
     before = set(glob.glob(str(root / "converted_notes_*.pkl")))
-    if key in ARC:
+    if key == "arcface":
         songs = mod.load_or_create_note_cache(root, True)
         _, _, test = mod.get_official_split_songs(root, songs)
         ds = mod.RemiTokenDataset(test, seq_len=768, hop_length=768, augment=False)
@@ -268,7 +265,7 @@ def make_dataset(key, mod, data_root):
         else:                                                                         # v9
             ds = mod.RemiTokenDataset(test, seq_len=768, hop_length=768, augment=False)
             ref = len(mod.RemiTokenDataset(test, seq_len=768, hop_length=384, augment=False))
-    rebuilt = bool(set(glob.glob(str(root / "converted_notes_*.pkl"))) - before) and key not in ARC   # arcface uses the official CSV split: order-proof
+    rebuilt = bool(set(glob.glob(str(root / "converted_notes_*.pkl"))) - before) and key != "arcface"   # arcface uses the official CSV split: order-proof
     return ds, ref, rebuilt
 
 
@@ -632,6 +629,66 @@ def write_csv(rows, path):
     print("saved", path, flush=True)
 
 
+# ------------------------------------------------------------------------------------------ multiple testing
+# Holm (1979) step-down correction. Each family is one kind of test (for example "is the circle of fifths or
+# the chromatic circle significant?") over every model in the CSV, kept separate for one layer (out / inp) and
+# for trained vs untrained copies. Adjusted p-values are written next to the raw ones as <tag>_q_<test>.
+# Permutation p-values of 0 are floored at 1 / (n_perm + 1) first, the smallest p-value n_perm permutations can give.
+HOLM_FAMILIES = {
+    "circles": ("fifths", "chrom"),          # paper Table 4: structure strength (Spearman) for the two circles
+    "k1_k5": ("k1", "k5"),                   # paper Table 4: Fourier shares of the chromatic circle and circle of fifths
+    "k3_k4": ("k3", "k4"),                   # paper Table 4b: Fourier shares of the major- and minor-third cycles
+    "k2_k6": ("k2", "k6"),                   # not reported in the paper
+}
+
+
+def holm_adjust(p):
+    """Holm-adjusted p-values, in the original order (same result as statsmodels multipletests 'holm')."""
+    p = np.asarray(p, float)
+    order = np.argsort(p, kind="stable")
+    m, running = len(p), 0.0
+    adj = np.empty(m)
+    for rank, i in enumerate(order):
+        running = max(running, (m - rank) * p[i])
+        adj[i] = min(1.0, running)
+    return adj
+
+
+def add_holm(rows, n_perm, families=HOLM_FAMILIES):
+    """Add Holm-adjusted p-values (<tag>_q_<test>) to rows in place; returns a list of family descriptions."""
+    floor = 1.0 / (n_perm + 1)
+    report = []
+    for tag in ("out", "inp"):
+        for untrained in (False, True):
+            group = [r for r in rows if str(r.get("untrained")).lower() == str(untrained).lower()]
+            for fam, tests in families.items():
+                cells = []                                   # (row, test, raw p)
+                for r in group:
+                    for t in tests:
+                        v = r.get(f"{tag}_p_{t}")
+                        if v not in (None, "") and np.isfinite(float(v)):
+                            cells.append((r, t, max(float(v), floor)))
+                if not cells:
+                    continue
+                adj = holm_adjust([c[2] for c in cells])
+                for (r, t, _), q in zip(cells, adj):
+                    r[f"{tag}_q_{t}"] = float(q)
+                report.append(f"{tag} {'untrained' if untrained else 'trained'} {fam}: {len(cells)} tests "
+                              f"({len(group)} models x {len(tests)})")
+    return report
+
+
+def holm_csv(paths, out_path, n_perm):
+    """Merge one or more theory_compare.csv files and write them back with Holm-adjusted p-values."""
+    rows = []
+    for p in paths:
+        with open(p, newline="") as f:
+            rows += list(csv.DictReader(f))
+    for line in add_holm(rows, n_perm):
+        print("  Holm family:", line, flush=True)
+    write_csv(rows, out_path)
+
+
 # ------------------------------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
@@ -649,7 +706,14 @@ def main():
     ap.add_argument("--heads", type=int, default=None, help="override attention heads (only if the inferred value is wrong)")
     ap.add_argument("--with_random", action="store_true", help="also measure an untrained copy of each architecture")
     ap.add_argument("--random_only", action="store_true", help="only untrained copies (smoke test; no checkpoint or data needed)")
+    ap.add_argument("--holm_only", nargs="+", metavar="CSV",
+                    help="no models: merge these theory_compare.csv files, add Holm-adjusted p-values, write "
+                         "<out_dir>/theory_compare_holm.csv (use --n_perm to match the runs)")
     args = ap.parse_args()
+    if args.holm_only:
+        os.makedirs(args.out_dir, exist_ok=True)
+        holm_csv(args.holm_only, os.path.join(args.out_dir, "theory_compare_holm.csv"), args.n_perm)
+        return
     sys.path.insert(0, args.src_dir)
     sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))      # theory_plots.py may sit next to this script
     import torch
@@ -743,6 +807,8 @@ def main():
             failures.append((key, "model", repr(e)[:300]))
             print(f"!! {key} failed: {e!r}", flush=True)
 
+    for line in add_holm(rows, args.n_perm):           # adjusted p-values over the models in this run
+        print("  Holm family:", line, flush=True)
     write_csv(rows, os.path.join(args.out_dir, "theory_compare.csv"))
     summary_figure(rows, os.path.join(args.out_dir, "theory_compare_summary.png"))
     if mats:
